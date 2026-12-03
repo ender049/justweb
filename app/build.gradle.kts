@@ -5,6 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val appVersionName = "0.1.8"
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 if (keystorePropertiesFile.exists()) {
@@ -27,8 +28,8 @@ android {
         applicationId = "com.justweb.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.1.7"
+        versionCode = 9
+        versionName = appVersionName
     }
 
     signingConfigs {
@@ -69,7 +70,7 @@ tasks.register("renameReleaseApk") {
     doLast {
         val releaseDir = file("$projectDir/build/outputs/apk/release")
         val source = releaseDir.resolve("app-release.apk")
-        val target = releaseDir.resolve("justweb-v0.1.7-release.apk")
+        val target = releaseDir.resolve("justweb-v$appVersionName-release.apk")
 
         if (source.exists()) {
             if (target.exists()) {
