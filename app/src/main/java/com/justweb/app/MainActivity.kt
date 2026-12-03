@@ -5,7 +5,6 @@ import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -97,26 +96,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openWebView(app: WebApp) {
-        startActivity(createWebAppIntent(app.id, fromShortcut = true))
-    }
-
-    private fun createWebAppIntent(
-        appId: String,
-        fromShortcut: Boolean,
-        forceReload: Boolean = false,
-        reuseExisting: Boolean = fromShortcut
-    ): Intent {
-        return Intent(this, WebViewActivity::class.java).apply {
-            action = "com.justweb.app.OPEN_WEB_APP"
-            putExtra("app_id", appId)
-            putExtra("force_reload", forceReload)
-            if (reuseExisting) {
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            if (fromShortcut) {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        }
+        startActivity(WebViewActivity.createLaunchIntent(this, app.id))
     }
 
     private fun editApp(app: WebApp) {
@@ -167,14 +147,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetToHome(app: WebApp, showToast: Boolean = true) {
-        startActivity(
-            createWebAppIntent(
-                appId = app.id,
-                fromShortcut = true,
-                forceReload = true,
-                reuseExisting = true
-            )
-        )
+        startActivity(WebViewActivity.createLaunchIntent(this, app.id, forceReload = true))
         if (showToast) {
             Toast.makeText(this, "已重新加载", Toast.LENGTH_SHORT).show()
         }
@@ -285,7 +258,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildPinnedShortcut(app: WebApp): ShortcutInfo {
-        val intent = createWebAppIntent(app.id, fromShortcut = true)
+        val intent = WebViewActivity.createLaunchIntent(this, app.id)
         val iconBitmap = iconStore.load(app.id) ?: generateIcon(app.id, app.name, true)
         return ShortcutInfo.Builder(this, "justweb_${app.id}")
             .setShortLabel(app.name)
@@ -298,7 +271,7 @@ class MainActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     private fun addToDesktopLegacy(app: WebApp) {
         try {
-            val intent = createWebAppIntent(app.id, fromShortcut = true)
+            val intent = WebViewActivity.createLaunchIntent(this, app.id)
 
             val addShortcutIntent = Intent("com.android.launcher.action.INSTALL_SHORTCUT").apply {
                 putExtra(Intent.EXTRA_SHORTCUT_INTENT, intent)
@@ -328,13 +301,16 @@ class MainActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     private fun removeDesktopShortcutLegacy(app: WebApp) {
         try {
-            val intent = createWebAppIntent(app.id, fromShortcut = true)
-            val uninstallShortcutIntent = Intent("com.android.launcher.action.UNINSTALL_SHORTCUT").apply {
-                putExtra(Intent.EXTRA_SHORTCUT_INTENT, intent)
-                putExtra(Intent.EXTRA_SHORTCUT_NAME, app.name)
-                putExtra("duplicate", false)
+            val intent = WebViewActivity.createLaunchIntent(this, app.id)
+            val legacyIntent = Intent(intent).apply { data = null }
+            for (shortcutIntent in listOf(intent, legacyIntent)) {
+                val uninstallShortcutIntent = Intent("com.android.launcher.action.UNINSTALL_SHORTCUT").apply {
+                    putExtra(Intent.EXTRA_SHORTCUT_INTENT, shortcutIntent)
+                    putExtra(Intent.EXTRA_SHORTCUT_NAME, app.name)
+                    putExtra("duplicate", false)
+                }
+                sendBroadcast(uninstallShortcutIntent)
             }
-            sendBroadcast(uninstallShortcutIntent)
         } catch (e: Exception) {
             android.util.Log.e("JustWeb", "removeDesktopShortcut failed", e)
         }

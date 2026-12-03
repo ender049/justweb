@@ -1,8 +1,10 @@
 package com.justweb.app
 
 import android.app.DownloadManager
+import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -37,6 +39,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -45,6 +50,7 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 class WebViewActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var webViewRoot: View
     private lateinit var webViewContainer: ViewGroup
     private lateinit var progressBar: LinearProgressIndicator
     private var app: WebApp? = null
@@ -52,6 +58,8 @@ class WebViewActivity : AppCompatActivity() {
     private lateinit var defaultUserAgent: String
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var popupWebView: WebView? = null
+    private var pageBarColor: Int? = null
+    private var pageColorGeneration = 0
     private var pendingPermissionAction: PendingPermissionAction? = null
     private var pendingBlobDownload: PendingBlobDownload? = null
     private val siteDataCleaner = SiteDataCleaner()
@@ -110,9 +118,56 @@ class WebViewActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val ACTION_OPEN_WEB_APP = "com.justweb.app.OPEN_WEB_APP"
         private const val EXTRA_APP_ID = "app_id"
         private const val EXTRA_FORCE_RELOAD = "force_reload"
         private const val KEY_WEBVIEW_STATE = "webview_state"
+
+        fun createLaunchIntent(context: Context, appId: String, forceReload: Boolean = false): Intent {
+            return Intent(context, WebViewActivity::class.java).apply {
+                action = ACTION_OPEN_WEB_APP
+                data = appTaskUri(appId)
+                putExtra(EXTRA_APP_ID, appId)
+                putExtra(EXTRA_FORCE_RELOAD, forceReload)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
+            }
+        }
+
+        private fun appTaskUri(appId: String): Uri = Uri.Builder()
+            .scheme("justweb")
+            .authority("site")
+            .appendPath(appId)
+            .build()
+
+        private const val PAGE_COLOR_SETTLE_MS = 750L
+        private val PAGE_BAR_COLOR_SCRIPT = """
+            (() => {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 1;
+                const context = canvas.getContext('2d');
+                if (!context) return null;
+
+                function opaqueColor(value) {
+                    context.clearRect(0, 0, 1, 1);
+                    context.fillStyle = 'transparent';
+                    context.fillStyle = value;
+                    context.fillRect(0, 0, 1, 1);
+                    const [red, green, blue, alpha] = context.getImageData(0, 0, 1, 1).data;
+                    return alpha === 255 ? (red << 16) | (green << 8) | blue : null;
+                }
+
+                // The current header can differ from a site's static theme-color.
+                for (const element of document.elementsFromPoint(innerWidth / 2, 1)) {
+                    const color = opaqueColor(getComputedStyle(element).backgroundColor);
+                    if (color !== null) return color;
+                }
+
+                const themeColors = [...document.querySelectorAll('meta[name="theme-color"]')];
+                const theme = themeColors.find(tag => tag.media && matchMedia(tag.media).matches)
+                    || themeColors.find(tag => !tag.media);
+                return theme ? opaqueColor(theme.content) : null;
+            })()
+        """.trimIndent()
         private val EMBEDDED_SCHEMES = setOf("about", "data", "file", "javascript")
         private val EXTENSION_MIME_TYPES = mapOf(
             "jpg" to "image/jpeg",
@@ -155,8 +210,27 @@ class WebViewActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         setContentView(R.layout.activity_web_view)
+        webViewRoot = findViewById(R.id.webViewRoot)
         webViewContainer = findViewById(R.id.webViewContainer)
         progressBar = findViewById(R.id.progressBar)
+
+        ViewCompat.setOnApplyWindowInsetsListener(webViewRoot) { view, insets ->
+            if (app?.fullscreen != false) {
+                view.setPadding(0, 0, 0, 0)
+                return@setOnApplyWindowInsetsListener insets
+            }
+
+            val safeAreaTypes = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            val safeArea = insets.getInsetsIgnoringVisibility(safeAreaTypes)
+            view.setPadding(safeArea.left, safeArea.top, safeArea.right, safeArea.bottom)
+
+            // The root already reserves this space. Keep dispatching the IME insets to the WebView.
+            WindowInsetsCompat.Builder(insets)
+                .setInsets(safeAreaTypes, Insets.NONE)
+                .setInsetsIgnoringVisibility(safeAreaTypes, Insets.NONE)
+                .setDisplayCutout(null)
+                .build()
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -170,9 +244,7 @@ class WebViewActivity : AppCompatActivity() {
             }
         })
 
-        if (!loadAppFromIntent(intent, savedInstanceState, reloadIfSameApp = false)) {
-            return
-        }
+        loadAppFromIntent(intent, savedInstanceState)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -217,11 +289,17 @@ class WebViewActivity : AppCompatActivity() {
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    pageColorGeneration++
                     progressBar.visibility = View.VISIBLE
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     applyWindowMode()
+                    val generation = pageColorGeneration
+                    updatePageBarColor()
+                    webViewRoot.postDelayed({
+                        if (pageColorGeneration == generation) updatePageBarColor()
+                    }, PAGE_COLOR_SETTLE_MS)
                 }
 
                 override fun onReceivedError(
@@ -348,25 +426,33 @@ class WebViewActivity : AppCompatActivity() {
         return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun loadAppFromIntent(intent: Intent, savedInstanceState: Bundle?, reloadIfSameApp: Boolean): Boolean {
-        val appId = intent.getStringExtra(EXTRA_APP_ID)
+    private fun loadAppFromIntent(launchIntent: Intent, savedInstanceState: Bundle?) {
+        val appId = launchIntent.getStringExtra(EXTRA_APP_ID)
         if (appId.isNullOrEmpty()) {
             finish()
-            return false
+            return
         }
 
         val resolvedApp = WebAppStorage(this).getById(appId)
         if (resolvedApp == null) {
             Toast.makeText(this, "应用不存在", Toast.LENGTH_SHORT).show()
             finish()
-            return false
+            return
         }
 
-        val currentAppId = app?.id
-        val forceReload = intent.getBooleanExtra(EXTRA_FORCE_RELOAD, false)
+        val forceReload = launchIntent.getBooleanExtra(EXTRA_FORCE_RELOAD, false)
+        if (launchIntent.data != appTaskUri(appId)) {
+            // Shortcuts created before document tasks stored the site ID only as an extra.
+            startActivity(createLaunchIntent(this, appId, forceReload))
+            if (app == null) finishAndRemoveTask()
+            return
+        }
 
-        if (!this::webView.isInitialized || currentAppId != resolvedApp.id) {
+        val reopening = app?.id == appId
+        setIntent(createLaunchIntent(this, appId))
+        if (!reopening) {
             recreateWebView(resolvedApp.id)
+            setSiteTaskTitle(resolvedApp.name)
         }
 
         app = resolvedApp
@@ -379,21 +465,25 @@ class WebViewActivity : AppCompatActivity() {
         val webViewState = savedInstanceState?.getBundle(KEY_WEBVIEW_STATE)
         if (webViewState != null && !forceReload) {
             webView.restoreState(webViewState)
-            return true
+            return
         }
 
-        if (!reloadIfSameApp && !forceReload && currentAppId == resolvedApp.id) {
-            return true
-        }
+        if (reopening && !forceReload) return
 
         destroyPopupWebView()
         webView.stopLoading()
         webView.clearHistory()
         webView.loadUrl(resolvedApp.url)
-        return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setSiteTaskTitle(name: String) {
+        setTaskDescription(ActivityManager.TaskDescription(name))
     }
 
     private fun recreateWebView(appId: String) {
+        pageBarColor = null
+        pageColorGeneration++
         if (this::webView.isInitialized) {
             destroyCurrentWebView()
         }
@@ -811,19 +901,41 @@ class WebViewActivity : AppCompatActivity() {
             }
         }
 
-        when {
-            config.fullscreen -> {
-                controller.isAppearanceLightStatusBars = false
-                controller.isAppearanceLightNavigationBars = false
-                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-            }
+        applySystemBarColors()
+        if (config.fullscreen) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_SWIPE
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        ViewCompat.requestApplyInsets(webViewRoot)
+    }
 
-            else -> {
-                controller.isAppearanceLightStatusBars = true
-                controller.isAppearanceLightNavigationBars = true
-                controller.show(WindowInsetsCompat.Type.systemBars())
+    private fun applySystemBarColors() {
+        val fullscreen = app?.fullscreen != false
+        val isDarkMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        val fallback = if (isDarkMode) Color.rgb(28, 28, 28) else Color.WHITE
+        val background = if (fullscreen) Color.BLACK else pageBarColor ?: fallback
+        webViewRoot.setBackgroundColor(background)
+
+        val useDarkIcons = !fullscreen && ColorUtils.calculateLuminance(background) > 0.179
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = useDarkIcons
+        controller.isAppearanceLightNavigationBars = useDarkIcons
+    }
+
+    private fun updatePageBarColor() {
+        if (app?.fullscreen != false || !this::webView.isInitialized || isDestroyed) return
+        val generation = pageColorGeneration
+        webView.evaluateJavascript(PAGE_BAR_COLOR_SCRIPT) { value ->
+            if (isDestroyed || generation != pageColorGeneration || app?.fullscreen != false) {
+                return@evaluateJavascript
             }
+            pageBarColor = value?.toIntOrNull()?.takeIf { it in 0..0xffffff }
+                ?.let { it or Color.BLACK }
+            applySystemBarColors()
         }
     }
 
@@ -874,14 +986,16 @@ class WebViewActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
-        applyWindowMode()
+        if (this::webView.isInitialized) {
+            webView.onResume()
+            applyWindowMode()
+            updatePageBarColor()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        loadAppFromIntent(intent, savedInstanceState = null, reloadIfSameApp = false)
+        loadAppFromIntent(intent, savedInstanceState = null)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -897,6 +1011,7 @@ class WebViewActivity : AppCompatActivity() {
             webView.requestLayout()
         }
         applyWindowMode()
+        webViewRoot.post { updatePageBarColor() }
     }
 
     override fun onPause() {
